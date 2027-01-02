@@ -1100,3 +1100,102 @@ func assertRecordedConditions(t *testing.T, got, want []recordedCondition) {
 		t.Fatalf("events = %#v, want %#v", got, want)
 	}
 }
+
+func TestDrainTimeoutValidation(t *testing.T) {
+	tests := []struct {
+		name           string
+		args           []string
+		wantErrContain string
+	}{
+		{
+			name:           "negative timeout is rejected before any API calls",
+			args:           []string{"node", "--timeout=-5s"},
+			wantErrContain: "timeout must be non-negative: -5s",
+		},
+		{
+			name:           "negative skip-wait-for-delete-timeout is rejected before any API calls",
+			args:           []string{"node", "--skip-wait-for-delete-timeout=-1"},
+			wantErrContain: "skip-wait-for-delete-timeout must be non-negative: -1",
+		},
+		{
+			name: "zero timeout and skip-wait-for-delete-timeout are allowed",
+			args: []string{"node", "--timeout=0s", "--skip-wait-for-delete-timeout=0"},
+		},
+		{
+			name: "positive timeout and skip-wait-for-delete-timeout are allowed",
+			args: []string{"node", "--timeout=10s", "--skip-wait-for-delete-timeout=5"},
+		},
+	}
+
+	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tf := cmdtesting.NewTestFactory()
+			defer tf.Cleanup()
+
+			var requestsMade atomic.Int32
+			tf.Client = &fake.RESTClient{
+				GroupVersion:         corev1.SchemeGroupVersion,
+				NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					requestsMade.Add(1)
+					switch {
+					case req.Method == "GET" && req.URL.Path == "/api":
+						return cmdtesting.GenResponseWithJsonEncodedBody(metav1.APIVersions{Versions: []string{"v1"}})
+					case req.Method == "GET" && req.URL.Path == "/api/v1":
+						return cmdtesting.GenResponseWithJsonEncodedBody(metav1.APIResourceList{GroupVersion: "v1"})
+					case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/nodes/node"):
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, cordonedNode)}, nil
+					case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/pods"):
+						return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, &corev1.PodList{})}, nil
+					default:
+						return nil, fmt.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
+
+			ioStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+			cmd := NewCmdDrain(tf, ioStreams)
+
+			var recovered interface{}
+			sawFatal := false
+			fatalMsg := ""
+			func() {
+				defer func() {
+					recovered = recover()
+					cmdutil.DefaultBehaviorOnFatal()
+				}()
+				cmdutil.BehaviorOnFatal(func(e string, code int) {
+					sawFatal = true
+					fatalMsg = e
+					panic(e)
+				})
+				cmd.SetArgs(tc.args)
+				_ = cmd.Execute()
+			}()
+
+			if recovered != nil && !sawFatal {
+				t.Fatalf("unexpected panic: %v", recovered)
+			}
+
+			if tc.wantErrContain != "" {
+				if !sawFatal {
+					t.Fatalf("expected error containing %q, got none", tc.wantErrContain)
+				}
+				if !strings.Contains(fatalMsg, tc.wantErrContain) {
+					t.Fatalf("expected error containing %q, got %q", tc.wantErrContain, fatalMsg)
+				}
+				if requestsMade.Load() != 0 {
+					t.Fatalf("expected 0 API requests when validation fails, got %d", requestsMade.Load())
+				}
+				return
+			}
+
+			if sawFatal {
+				t.Fatalf("unexpected error: %s", fatalMsg)
+			}
+		})
+	}
+}

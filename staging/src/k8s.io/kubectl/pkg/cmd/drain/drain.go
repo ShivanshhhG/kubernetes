@@ -251,6 +251,12 @@ func (o *DrainCmdOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args [
 	if len(args) > 0 && len(o.drainer.Selector) > 0 {
 		return cmdutil.UsageErrorf(cmd, "error: cannot specify both a node name and a --selector option")
 	}
+	if o.drainer.Timeout < 0 {
+		return cmdutil.UsageErrorf(cmd, "timeout must be non-negative: %v", o.drainer.Timeout)
+	}
+	if o.drainer.SkipWaitForDeleteTimeoutSeconds < 0 {
+		return cmdutil.UsageErrorf(cmd, "skip-wait-for-delete-timeout must be non-negative: %d", o.drainer.SkipWaitForDeleteTimeoutSeconds)
+	}
 
 	o.drainer.DryRunStrategy, err = cmdutil.GetDryRunStrategy(cmd)
 	if err != nil {
